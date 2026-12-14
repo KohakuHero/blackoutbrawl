@@ -18317,18 +18317,23 @@ const SUPABASE_CDN = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 const PEERJS_CDN = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
 // ================================================================================================================
 
-// Online play: a nickname, QUICK MATCH, and 1 v 1 fights against someone on another device.
+// Online play: a nickname, QUICK MATCH, rooms (public, or private with a password), and 1 v 1 fights against someone
+// on another device.
 //
-// QUICK MATCH starts PeerJS (which gives this device a peer ID), then joins the Supabase presence channel with that ID.
-// Everyone waiting there is in the same list; the two who have waited longest pair up: the one with the lower ID calls
-// the other over PeerJS, both leave the lobby, and the fight runs over that direct link. Each side sends its button
-// presses a few frames before they count (lockstep): both screens run the very same fight frame by frame, so the
-// fight itself never has to be sent. Every half second both compare a fingerprint of the fight; if they ever disagree,
-// the host's copy is sent across and the guest's is put right.
+// Everyone looking for a fight is in one Supabase presence channel ("matchmaking-lobby"), under their PeerJS peer ID.
+// QUICK MATCH: the two who have waited longest pair up; the one with the lower ID calls the other over PeerJS and both
+// leave the lobby. A room: the host stays in the lobby (as a room, which FIND A ROOM lists) until it closes; whoever
+// joins calls the host over PeerJS and, for a private room, sends the password, which only the host ever sees.
+// In a room, both players pick their fighters and press READY; once both are ready the host starts the match, and
+// after it they're back in the room, to get READY again or leave.
+// A match runs over the direct link: each side sends its button presses a few frames before they count (lockstep), so
+// both screens run the very same fight frame by frame and the fight itself never has to be sent. Every half second
+// both compare a fingerprint of the fight; if they ever disagree, the host's copy is sent across and the guest's is
+// put right.
 window.BB = window.BB || {};
 BB.Online = (() => {
 const W = 320, H = 180;
-const APP = 'blackout-brawl', VER = 63;
+const APP = 'blackout-brawl', VER = 64;
 const T = (ctx, s, x, y, o) => BB.text(ctx, s, x, y, o);
 const inBox = (x, y, b) => x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -18386,18 +18391,25 @@ const PICK_KEY = 'bb-online';
 const pick = { ch: 'kuro', stage: Math.floor(Math.random() * BB.STAGES.length) };
 try { const s = JSON.parse(localStorage.getItem(PICK_KEY) || '{}'); if (validChar(s.ch)) pick.ch = s.ch; if (validStage(s.stage)) pick.stage = s.stage; } catch (e) { /* storage off */ }
 const savePick = () => { try { localStorage.setItem(PICK_KEY, JSON.stringify(pick)); } catch (e) { /* storage off */ } };
-const S = { note: '', noteT: 0 };
-function note(s) { S.note = s; S.noteT = now(); }
+const S = { note: '', noteT: 0, good: false, lock: false, pw: '' };   // (lock, pw: the last room you made, to make the next one quicker)
+function note(s, good) { S.note = s; S.noteT = now(); S.good = !!good; }
 
 function open() {                                     // PLAY ONLINE from the main menu
   if (!nick) return BB.Scenes.go('onick', { first: true });
   BB.Scenes.go('online');
 }
 function toMenu(msg) { if (msg) note(msg); BB.Scenes.go('online'); }
-function picked(id) { pick.ch = id; savePick(); BB.Scenes.go('online'); }
-function stagePicked(i) { pick.stage = i; savePick(); BB.Scenes.go('online'); }
-function backFromSelect() { BB.Scenes.go('online'); }
-function backFromStage() { BB.Scenes.go('online'); }
+const inRoom = () => !!M || HOST.on;
+// a fighter or stage chosen: from the online menu, or in a room (where the other player sees it)
+function picked(id) { pick.ch = id; savePick(); if (inRoom()) roomChanged(); else BB.Scenes.go('online'); }
+function stagePicked(i) { pick.stage = i; savePick(); if (inRoom()) roomChanged(); else BB.Scenes.go('online'); }
+function backFromSelect() { BB.Scenes.go(inRoom() ? 'oroom' : 'online'); }
+function backFromStage() { BB.Scenes.go(inRoom() ? 'oroom' : 'online'); }
+function roomChanged() {
+  if (M && (M.st === 'room' || M.st === 'end')) { M.ch[M.side] = pick.ch; M.stages[M.side] = pick.stage; M.ready = false; M.dirty = true; }
+  if (HOST.on) retrack();                             // (the room list shows the host's fighter and stage)
+  BB.Scenes.go('oroom');
+}
 
 // ------------------------------------------------------------------ the two libraries, from the CDN
 const peerClass = () => window.Peer || (window.peerjs && window.peerjs.Peer) || null;
@@ -18423,36 +18435,64 @@ function loadLibs() {
 }
 const projectUrl = () => String(SUPABASE_URL).trim().replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
 
-// ------------------------------------------------------------------ QUICK MATCH: PeerJS + the Supabase lobby
-// st: off, load (libraries), peer (getting an ID), join (into the lobby), lobby (waiting), call (calling someone),
-//     answer (someone is calling us), found (paired: the fight is about to start), error
-const N = { st: 'off', why: '', run: 0, peer: null, id: '', sb: null, lobby: null, tracked: false, joinT: 0, list: [],
-  tried: new Map(), partner: null, expectT: 0, call: null, callT: 0, seed: 1 };
-function quickMatch() {
+// ------------------------------------------------------------------ PeerJS and the Supabase lobby
+// The lobby lists QUICK MATCH players waiting to be paired (kind quick) and open rooms (kind room: the host's peer ID,
+// nickname, fighter and stage, public or private, full or not). Looking at the rooms only listens in. A room's password
+// never goes into the lobby: whoever joins sends it to the host over their PeerJS link, and the host checks it.
+// The channel is joined once, with this device's peer ID as its presence key, and kept while it's needed; what this
+// device shows in it (QUICK MATCH, a room, or nothing) changes with track and untrack.
+// N.st: off, load (libraries), peer (getting a peer ID), join (into the lobby), lobby/call/answer (QUICK MATCH: waiting,
+//       calling someone, someone calling us), found (paired), browse (looking at the rooms), enter (knocking on a room),
+//       host (our room is open), room (in someone else's room), error
+const N = { st: 'off', why: '', run: 0, peer: null, peerP: null, id: '', sb: null, lobby: null, lobbyKey: '', lobbyP: null, subbed: false,
+  closing: null, payload: null, tracked: false, joinT: 0, list: [], rooms: [], tried: new Map(), partner: null, expectT: 0, call: null,
+  callT: 0, seed: 1, target: null, joinPw: '', pend: new Set() };
+const HOST = { on: false, lock: false, pw: '', fails: new Map(), wrong: [] };   // our own room, while it's open
+function start(goal, payload) {                       // the libraries, a peer ID, the lobby, and what we show in it
   const run = ++N.run;
-  Object.assign(N, { st: 'load', why: '', list: [], partner: null, call: null });
+  closeCall();
+  Object.assign(N, { st: 'load', why: '', partner: null, payload: payload || null, joinT: Date.now() });
   N.tried.clear();
   loadLibs()
     .then(() => { if (run !== N.run) throw null; N.st = 'peer'; return ensurePeer(); })
-    .then(() => { if (run !== N.run) throw null; N.st = 'join'; return joinLobby(run); })
+    .then(() => { if (run !== N.run) throw null; N.st = 'join'; return openLobby(); })
+    .then(() => { if (run !== N.run) throw null; return show(); })
+    .then(() => { if (run !== N.run) throw null; N.st = goal; onLobby(); })
     .catch(e => { if (e && run === N.run) fail(e.message || 'peer'); });
 }
-function fail(why) { N.run++; closeCall(); leaveLobby(); N.st = 'error'; N.why = why; }
-function cancelSearch() { N.run++; closeCall(); leaveLobby(); if (N.st !== 'found') N.st = 'off'; }
+function quickMatch() { start('lobby', () => ({ app: APP, v: VER, kind: 'quick', peer: N.id, nick, t: N.joinT })); }
+function browseRooms() { start('browse', null); }
+function createRoom(lock, pw) {
+  Object.assign(HOST, { on: true, lock: !!lock, pw: lock ? pw : '', fails: new Map(), wrong: [] });
+  S.note = '';                                        // (old news from before this room)
+  start('host', roomPresence);
+}
+const roomPresence = () => ({ app: APP, v: VER, kind: 'room', peer: N.id, nick, lock: HOST.lock, full: !!M, ch: pick.ch, stage: pick.stage, t: N.joinT });
+function fail(why) { N.run++; closeCall(); N.payload = null; closeLobby(); N.st = 'error'; N.why = why; }
+function stopLooking() {                              // out of the lobby's lists (the channel stays open for next time)
+  if (HOST.on) return;
+  N.run++; closeCall(); advertise(null);
+  if (N.st !== 'found' && N.st !== 'room') N.st = 'off';
+}
 function shutdown() {                                 // leaving online play altogether
-  cancelSearch(); N.st = 'off';
-  const p = N.peer; N.peer = null; N.id = '';
+  if (M || HOST.on) closeRoom();
+  N.run++; closeCall(); N.payload = null; closeLobby(); N.st = 'off';
+  const p = N.peer; N.peer = null; N.peerP = null; N.id = '';
   if (p) try { p.destroy(); } catch (e) { /* gone */ }
 }
 function closeCall() { const c = N.call; N.call = null; if (c && !(M && M.conn === c)) try { c.close(); } catch (e) { /* gone */ } }
+const closeLater = c => setTimeout(() => { try { c.close(); } catch (e) { /* gone */ } }, 500);
 
-// PeerJS: this device's ID on the PeerJS server (kept between matches)
+// PeerJS: this device's ID on the PeerJS server (kept while online play is open)
 function ensurePeer() {
   const old = N.peer;
-  if (old && !old.destroyed && N.id) { if (old.disconnected) try { old.reconnect(); } catch (e) { /* retried below */ } return Promise.resolve(N.id); }
+  if (old && !old.destroyed) {
+    if (N.id) { if (old.disconnected) try { old.reconnect(); } catch (e) { /* retried below */ } return Promise.resolve(N.id); }
+    if (N.peerP) return N.peerP;                      // (still getting its ID)
+  }
   if (old) try { old.destroy(); } catch (e) { /* gone */ }
   N.peer = null; N.id = '';
-  return new Promise((res, rej) => {
+  const pp = N.peerP = new Promise((res, rej) => {
     const P = peerClass();
     let peer, done = false;
     try { peer = new P({ debug: 1 }); } catch (e) { return rej(new Error('webrtc')); }
@@ -18467,56 +18507,93 @@ function ensurePeer() {
     peer.on('error', err => {
       const type = err && err.type;
       if (!done) { done = true; clearTimeout(to); try { peer.destroy(); } catch (e) { /* gone */ } return rej(new Error(type === 'browser-incompatible' ? 'webrtc' : 'peer')); }
-      if (type === 'peer-unavailable') { if (N.st === 'call') callFailed(N.partner); return; }   // whoever we called has gone
-      if (peer.destroyed && N.peer === peer) { N.peer = null; N.id = ''; if (['join', 'lobby', 'call', 'answer'].includes(N.st)) fail('peer'); }
+      if (type === 'peer-unavailable') {                // whoever we called has gone
+        if (N.st === 'call') callFailed(N.partner); else if (N.st === 'enter') joinFailed('gone');
+        return;
+      }
+      if (peer.destroyed && N.peer === peer) { N.peer = null; N.id = ''; if (['join', 'lobby', 'call', 'answer', 'browse', 'enter', 'host'].includes(N.st)) fail('peer'); }
     });
   });
+  pp.then(() => {}, () => {}).then(() => { if (N.peerP === pp) N.peerP = null; });
+  return pp;
 }
 
-// Supabase: the "matchmaking-lobby" presence channel, keyed by peer ID, carrying the ID, nickname and version
-function joinLobby(run) {
-  return new Promise((res, rej) => {
+// Supabase: the "matchmaking-lobby" presence channel
+function openLobby() {
+  if (N.lobby && N.lobbyKey === N.id) return N.subbed ? Promise.resolve() : N.lobbyP;
+  return closeLobby().then(() => {
+    if (N.lobby && N.lobbyKey === N.id) return N.subbed ? undefined : N.lobbyP;   // (opened meanwhile)
     let ch;
     try {
       if (!N.sb) N.sb = window.supabase.createClient(projectUrl(), SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
       ch = N.sb.channel('matchmaking-lobby', { config: { presence: { key: N.id } } });
-    } catch (e) { return rej(new Error('lobby')); }
-    N.lobby = ch; N.tracked = false; N.joinT = Date.now();
-    const live = () => N.lobby === ch && run === N.run;
-    const to = setTimeout(() => { if (live() && !N.tracked) rej(new Error('lobby')); }, 15000);
-    ch.on('presence', { event: 'sync' }, () => { if (N.lobby === ch) onLobby(); });
-    ch.subscribe(status => {
-      if (!live()) return;
-      if (status === 'SUBSCRIBED') {                  // (again after a reconnect: put ourselves back in the list)
-        Promise.resolve(ch.track({ peer: N.id, nick, v: VER, app: APP, t: N.joinT })).then(r => {
-          if (!live()) return;
-          if (r && r !== 'ok') { if (!N.tracked) { clearTimeout(to); rej(new Error('lobby')); } return; }
-          if (!N.tracked) { N.tracked = true; clearTimeout(to); if (N.st === 'join') N.st = 'lobby'; res(); }
-          onLobby();
-        }, () => { if (live() && !N.tracked) { clearTimeout(to); rej(new Error('lobby')); } });
-      } else if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !N.tracked) { clearTimeout(to); rej(new Error('lobby')); }
+      ch.on('presence', { event: 'sync' }, () => { if (N.lobby === ch) onLobby(); });
+    } catch (e) { return Promise.reject(new Error('lobby')); }
+    N.lobby = ch; N.lobbyKey = N.id; N.subbed = false; N.tracked = false;
+    const lp = N.lobbyP = new Promise((res, rej) => {
+      let done = false;
+      const to = setTimeout(() => { if (!done) { done = true; rej(new Error('lobby')); } }, 15000);
+      try {
+        ch.subscribe(status => {
+          if (N.lobby !== ch) return;
+          if (status === 'SUBSCRIBED') {
+            N.subbed = true;
+            if (!done) { done = true; clearTimeout(to); res(); }
+            else if (N.payload) show().catch(() => {});  // (back after a dropped connection: back in the list)
+            onLobby();
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            N.subbed = false; N.tracked = false;          // (it tries again by itself, and says SUBSCRIBED when it's back)
+            if (!done) { done = true; clearTimeout(to); rej(new Error('lobby')); }
+          }
+        });
+      } catch (e) { done = true; clearTimeout(to); rej(new Error('lobby')); }
     });
+    lp.catch(() => { if (N.lobby === ch) closeLobby(); });   // (a fresh start next time)
+    return lp;
   });
 }
-function leaveLobby() {                               // out of the list (and off the channel)
+function closeLobby() {                               // off the lobby channel altogether
   const ch = N.lobby, sb = N.sb;
-  N.lobby = null; N.tracked = false; N.list = [];
-  if (!ch) return;
-  Promise.resolve().then(() => ch.untrack()).catch(() => {}).then(() => sb && sb.removeChannel(ch)).catch(() => {});
+  Object.assign(N, { lobby: null, lobbyKey: '', lobbyP: null, subbed: false, tracked: false, list: [], rooms: [] });
+  if (ch && sb) {
+    const gone = Promise.resolve().then(() => sb.removeChannel(ch)).catch(() => {});
+    const p = N.closing = Promise.race([gone, new Promise(r => setTimeout(r, 4000))]).then(() => { if (N.closing === p) N.closing = null; });
+  }
+  return N.closing || Promise.resolve();
 }
-function lobbyList() {                                // everyone waiting, longest-waiting first
+function show() {                                     // put what N.payload says in the lobby, or take us out of it
+  const ch = N.lobby;
+  if (!ch || !N.subbed) return Promise.reject(new Error('lobby'));
+  if (!N.payload) {
+    if (!N.tracked) return Promise.resolve();
+    N.tracked = false;
+    return Promise.resolve().then(() => ch.untrack()).then(() => {}, () => {});
+  }
+  return Promise.resolve().then(() => ch.track(N.payload())).then(r => {
+    if (r && r !== 'ok') throw new Error('lobby');
+    if (N.lobby === ch) N.tracked = true;
+  }, () => { throw new Error('lobby'); });
+}
+function advertise(fn) { N.payload = fn || null; if (N.lobby && N.subbed) show().catch(() => {}); }
+function retrack() { if (N.payload && N.lobby && N.subbed) show().catch(() => {}); }
+function lobbyList(kind) {                            // the lobby's QUICK MATCH players, or its rooms: longest-waiting first
   const out = [], st = (N.lobby && N.lobby.presenceState()) || {};
   for (const k of Object.keys(st)) {
     const arr = st[k], e = Array.isArray(arr) && arr[arr.length - 1];
-    if (!e || e.app !== APP || e.v !== VER || typeof e.peer !== 'string' || !/^[\w-]{1,64}$/.test(e.peer)) continue;
-    out.push({ peer: e.peer, nick: shownNick(e.nick), t: Number.isFinite(e.t) ? e.t : 0 });
+    if (!e || e.app !== APP || e.v !== VER || (e.kind || 'quick') !== kind || typeof e.peer !== 'string' || !/^[\w-]{1,64}$/.test(e.peer)) continue;
+    out.push({ peer: e.peer, nick: shownNick(e.nick), t: Number.isFinite(e.t) ? e.t : 0, lock: e.lock === true, full: e.full === true,
+      ch: validChar(e.ch) ? e.ch : 'kuro', stage: validStage(e.stage) ? e.stage : 0 });
   }
   return out.sort((a, b) => (a.t - b.t) || (a.peer < b.peer ? -1 : a.peer > b.peer ? 1 : 0));
 }
-function onLobby() { N.list = lobbyList(); pairUp(); }
-// pairing: the list in waiting order, taken two at a time; of each two, the lower ID calls the higher. Everyone works
-// it out from the same list, so they agree; if they don't quite (someone's list is a moment behind), a call that can't
-// be taken is turned down and both look again.
+function onLobby() {
+  N.list = lobbyList('quick');
+  N.rooms = lobbyList('room').filter(r => r.peer !== N.id).sort((a, b) => (a.full - b.full) || (a.t - b.t));   // (open ones first)
+  if (N.st === 'lobby') pairUp();
+}
+// QUICK MATCH pairing: the waiting list taken two at a time; of each two, the lower ID calls the higher. Everyone works
+// it out from the same list, so they agree; if they don't quite (a list a moment behind), the call is turned down and
+// both look again.
 function pairUp() {
   if (N.st !== 'lobby' || !N.id) return;
   const t = Date.now();
@@ -18548,12 +18625,17 @@ function callFailed(o) {
   if (o && o.peer) N.tried.set(o.peer, Date.now() + 20000);
   if (N.st === 'call' || N.st === 'answer') { N.st = 'lobby'; setTimeout(pairUp, 400); }
 }
-function incoming(conn) {                             // someone is calling: take it if we're waiting and not calling anyone
+function incoming(conn) {                             // someone is calling: into our room, or to pair up for QUICK MATCH
   conn.on('data', d => route(conn, d));
-  conn.on('close', () => { if (N.call === conn) callFailed(null); else gone(conn); });
+  conn.on('close', () => { N.pend.delete(conn); if (N.call === conn) callFailed(null); else gone(conn); });
   conn.on('error', () => { /* (close follows) */ });
   conn.on('open', () => {
-    if (N.st !== 'lobby' || N.call) { safeSend(conn, { k: 'busy' }); setTimeout(() => { try { conn.close(); } catch (e) { /* gone */ } }, 600); return; }
+    if (HOST.on) {                                    // a knock on our room's door: wait for them to say who they are
+      N.pend.add(conn);
+      setTimeout(() => { if (N.pend.delete(conn)) try { conn.close(); } catch (e) { /* gone */ } }, 10000);
+      return;
+    }
+    if (N.st !== 'lobby' || N.call) { safeSend(conn, { k: 'busy' }); closeLater(conn); return; }
     N.st = 'answer'; N.call = conn; N.callT = Date.now(); N.partner = { peer: conn.peer, nick: '' };
     setTimeout(() => { if (N.call === conn && N.st === 'answer') callFailed(null); }, 8000);
   });
@@ -18561,20 +18643,91 @@ function incoming(conn) {                             // someone is calling: tak
 function route(conn, d) {                             // everything that arrives on a PeerJS link comes through here
   if (!d || typeof d !== 'object') return;
   if (M && M.conn === conn) return onMatchMsg(d);
+  if (N.pend.has(conn)) {                             // at our room's door
+    N.pend.delete(conn);
+    if (d.k === 'join') return hostJoin(conn, d);
+    safeSend(conn, { k: 'busy' }); return closeLater(conn);
+  }
   if (N.call !== conn) return;
+  if (N.st === 'enter') {                             // our knock on a room's door: in, or not
+    if (d.k === 'welcome' && d.app === APP && d.v === VER) return entered(conn, d);
+    if (d.k === 'deny') return joinFailed(String(d.why || ''));
+    if (d.k === 'busy' || d.k === 'ver') return joinFailed(d.k === 'ver' ? 'version' : 'gone');
+    return;
+  }
+  if (d.k === 'join') { safeSend(conn, { k: 'deny', why: 'gone' }); return callFailed(null); }   // (no room here any more)
   if (d.k === 'busy' || d.k === 'ver') return callFailed({ peer: conn.peer });
   if (d.k !== 'hi' || d.app !== APP) return;
   if (d.v !== VER) { safeSend(conn, { k: 'ver' }); return callFailed({ peer: conn.peer }); }
   if (N.st === 'answer') { safeSend(conn, hello(0)); return paired(conn, 'g', d); }
   if (N.st === 'call') return paired(conn, 'h', d);
 }
-function paired(conn, role, d) {                      // a pair: out of the lobby, and the match starts on this link
+function paired(conn, role, d) {                      // QUICK MATCH: a pair, out of the lobby, and the first match is on
   N.call = null; N.st = 'found'; N.run++;
-  leaveLobby();
+  N.payload = null; closeLobby();
   const opp = { nick: shownNick(d.nick), ch: validChar(d.ch) ? d.ch : 'kuro', stage: validStage(d.stage) ? d.stage : 0 };
   const me = { nick, ch: pick.ch, stage: pick.stage }, h = role === 'h' ? me : opp, g = role === 'h' ? opp : me;
   const seed = role === 'h' ? N.seed : (Number.isInteger(d.seed) && d.seed > 0 ? d.seed : 1);
-  startMatch(conn, role, { nicks: [h.nick, g.nick], ch: [h.ch, g.ch], stages: [h.stage, g.stage], seed });
+  M = newMatch({ conn, role, side: role === 'h' ? 0 : 1, nicks: [h.nick, g.nick], ch: [h.ch, g.ch], stages: [h.stage, g.stage], stage: h.stage,
+    seed, gen: 1, kind: 'quick' });
+  beginVS();
+  BB.Scenes.go('oroom');
+}
+// ---- rooms
+// the host: someone knocks; in they come if the room isn't full, they're on this version and (private) the password's right
+function hostJoin(conn, d) {
+  N.pend.delete(conn);
+  const deny = why => { safeSend(conn, { k: 'deny', why }); closeLater(conn); };
+  if (d.app !== APP || d.v !== VER) return deny('version');
+  if (M || !HOST.on) return deny('full');
+  const t = now(), f = HOST.fails.get(conn.peer) || { n: 0, until: 0 };
+  HOST.wrong = HOST.wrong.filter(w => t - w < 60000);
+  if (f.until > t || HOST.wrong.length >= 10) return deny('wait');   // (too many wrong guesses lately)
+  if (HOST.lock && String(d.pw || '').toUpperCase() !== HOST.pw) {
+    HOST.wrong.push(t);
+    if (++f.n >= 3) { f.n = 0; f.until = t + 60000; }
+    HOST.fails.set(conn.peer, f);
+    return deny(f.until > t ? 'wait' : 'password');
+  }
+  HOST.fails.delete(conn.peer);
+  const ch = validChar(d.ch) ? d.ch : 'kuro', st = validStage(d.stage) ? d.stage : pick.stage;
+  M = newMatch({ conn, role: 'h', side: 0, nicks: [nick, shownNick(d.nick)], ch: [pick.ch, ch], stages: [pick.stage, st], stage: pick.stage,
+    kind: HOST.lock ? 'private' : 'public' });
+  safeSend(conn, { k: 'welcome', app: APP, v: VER, nick, ch: pick.ch, stage: pick.stage, lock: HOST.lock });
+  retrack();                                          // (the room shows as full in the list now)
+  note(M.nicks[1] + ' JOINED YOUR ROOM', true);
+  BB.Audio.play('select');
+}
+// a player: knock on a room (with its password, if it has one)
+function joinRoom(r, pw) {
+  N.st = 'enter'; N.target = r; N.joinPw = pw || '';
+  let conn = null;
+  try { conn = N.peer.connect(r.peer, { reliable: true, serialization: 'json', metadata: { app: APP, v: VER } }); } catch (e) { conn = null; }
+  if (!conn) return joinFailed('gone');
+  N.call = conn;
+  conn.on('open', () => { if (N.call === conn) safeSend(conn, { k: 'join', app: APP, v: VER, nick, ch: pick.ch, stage: pick.stage, pw: N.joinPw }); });
+  conn.on('data', d => route(conn, d));
+  conn.on('close', () => { if (N.call === conn && N.st === 'enter') joinFailed('gone'); else gone(conn); });
+  conn.on('error', () => { if (N.call === conn && N.st === 'enter') joinFailed('gone'); });
+  setTimeout(() => { if (N.call === conn && N.st === 'enter') joinFailed('gone'); }, 10000);
+}
+function joinFailed(why) {
+  closeCall();
+  if (N.st !== 'enter') return;
+  N.st = 'browse';
+  const r = N.target;
+  if (why === 'password' || why === 'wait') return BB.Scenes.go('opass', { room: r, err: why === 'wait' ? 'TOO MANY TRIES. WAIT A MINUTE' : 'WRONG PASSWORD' });
+  note(why === 'full' ? 'THAT ROOM IS FULL' : why === 'version' ? 'THAT ROOM IS ON ANOTHER VERSION' : 'COULDN\'T REACH THAT ROOM');
+  BB.Scenes.go('orooms');
+}
+function entered(conn, d) {                           // in: out of the lobby, into the room
+  N.call = null; N.st = 'room'; N.run++;
+  N.payload = null; closeLobby();
+  const st = validStage(d.stage) ? d.stage : 0;
+  M = newMatch({ conn, role: 'g', side: 1, nicks: [shownNick(d.nick), nick], ch: [validChar(d.ch) ? d.ch : 'kuro', pick.ch], stages: [st, pick.stage],
+    stage: st, kind: d.lock ? 'private' : 'public' });
+  BB.Audio.play('select');
+  BB.Scenes.go('oroom');
 }
 function gone(conn) { if (M && M.conn === conn) M.closed = true; }
 
@@ -18735,20 +18888,24 @@ function restoreState(F, snap) {                      // (from a fresh copy of t
   put(F, snap.F); F.f.forEach((f, i) => put(f, snap.f[i]));
 }
 
-// ------------------------------------------------------------------ a match: lockstep
+// ------------------------------------------------------------------ two players in a room, and their matches
 let M = null;
 const CHECK = 30;                                     // frames between fingerprints
+// st: room (picking, getting ready), vs (both ready: the VS card), go (fighting), end (the result), gone (they left)
+// stages: each player's stage; a room's matches are on the host's, QUICK MATCH takes turns. stage: this match's.
 function newMatch(o) {
   return Object.assign({
-    conn: null, role: 'h', side: 0, nicks: ['', ''], ch: ['kuro', 'jeff'], stages: [0, 0], seed: 1, gen: 1,
-    st: 'wait', F: null, rem: null, seenAt: 0, closed: false,
-    rtt: [], D: 6, tickN: 0, stallT: 0, stalls: [], remFr: 0, remFrAt: 0, endInfo: null, rm: 0, remRm: 0,
-    served: -1, servedT: 0, resim: false, oppQuit: false,
+    conn: null, role: 'h', side: 0, nicks: ['', ''], ch: ['kuro', 'jeff'], stages: [0, 0], stage: 0, seed: 1, gen: 0, kind: 'public',
+    st: 'room', F: null, rem: null, seenAt: now(), closed: false, ready: false, remReady: false, dirty: true, roomT: 0, goT: 0, needGo: false,
+    rtt: [], D: 6, tickN: 0, stallT: 0, stalls: [], remFr: 0, remFrAt: 0, endInfo: null, why: '',
+    served: -1, servedT: 0, resim: false, oppQuit: false, vsT: 0, vsAt: 0,
   }, o);
 }
+const nextStage = () => M.kind === 'quick' ? M.stages[M.gen % 2] : M.stages[0];
 function resetLockstep() {
   Object.assign(M, { inp: [[], []], next: 0, myTop: -1, remTop: -1, remAck: -1, pend: 0, hashes: new Map(), clones: new Map(), cores: new Map(),
-    hs: [], rq: -1, rqT: 0, rsDone: -1, resyncs: 0, lastResync: -1, desync: false, endInfo: null, remEnd: null, served: -1 });
+    hs: [], rq: -1, rqT: 0, rsDone: -1, resyncs: 0, lastResync: -1, desync: false, endInfo: null, remEnd: null, served: -1, rem: null,
+    stallT: 0, stalls: [] });
   const me = M.side;
   for (let f = 0; f < M.D; f++) M.inp[me][f] = 0;      // the first few frames: nobody's pressing anything yet
   M.myTop = M.D - 1;
@@ -18758,11 +18915,36 @@ function send(d) {                                    // to the other player, ov
   if (!c || !c.open) return false;
   try { const dc = c.dataChannel; if (dc && dc.bufferedAmount > 262144) return false; c.send(d); return true; } catch (e) { return false; }
 }
-function startMatch(conn, role, info) {
-  M = newMatch({ conn, role, side: role === 'h' ? 0 : 1, nicks: info.nicks, ch: info.ch, stages: info.stages, seed: info.seed, gen: 1, st: 'wait' });
-  M.seenAt = M.vsAt = now(); M.vsT = 0;              // (the VS card shows for a moment, then the fight starts: see osearch)
+function beginVS() { M.st = 'vs'; M.vsT = 0; M.vsAt = now(); M.ready = M.remReady = false; }
+function vsStep() {                                   // (from the room scene) the VS card for a moment, then the fight
+  if (!M || M.st !== 'vs') return;
+  if (++M.vsT >= 90 || now() - M.vsAt > 4000) startFight();
 }
-const stageOf = gen => M.stages[(gen - 1) % 2];      // the host's stage, then the guest's on a rematch, and so on
+const goMsg = () => ({ k: 'go', gen: M.gen, seed: M.seed, stage: M.stage, ch: [M.ch[0], M.ch[1]] });
+function hostGo() {                                   // the host: both ready, so the next match is on
+  const st = nextStage();
+  M.gen++; M.stage = st; M.seed = 1 + Math.floor(Math.random() * 2e9);
+  send(goMsg()); M.goT = now(); M.needGo = true;      // (sent again until their side of the new match is heard from)
+  beginVS();
+  if (BB.Scenes.name !== 'oroom') BB.Scenes.go('oroom');
+}
+function checkGo() { if (M && M.role === 'h' && M.st === 'room' && M.ready && M.remReady && !M.closed && !M.oppQuit) hostGo(); }
+function roomMsg(d) {                                 // their nickname, fighter, stage and READY
+  const o = 1 - M.side;
+  if (typeof d.nick === 'string') M.nicks[o] = shownNick(d.nick);
+  if (M.st !== 'room' && M.st !== 'end') return;     // (the next match is set: nothing changes now)
+  if (validChar(d.ch)) M.ch[o] = d.ch;
+  if (validStage(d.stage)) M.stages[o] = d.stage;
+  M.remReady = d.ready === true && d.gen === M.gen;
+  checkGo();
+}
+function goRecv(d) {                                  // the guest: the host says the next match is on, and how
+  if (M.role !== 'g' || !Number.isInteger(d.gen) || d.gen <= M.gen || !Number.isInteger(d.seed) || !validStage(d.stage)) return;
+  if (!Array.isArray(d.ch) || !validChar(d.ch[0]) || !validChar(d.ch[1])) return;
+  Object.assign(M, { gen: d.gen, seed: d.seed, stage: d.stage, ch: [d.ch[0], d.ch[1]] });
+  beginVS();
+  if (BB.Scenes.name !== 'oroom') BB.Scenes.go('oroom');    // (from the result screen, or choosing a fighter)
+}
 function matchSend() {
   if (!M) return;
   const p = { k: 'st', gen: M.gen, st: M.st, t: Math.round(now()) };
@@ -18775,20 +18957,20 @@ function matchSend() {
     p.hs = M.hs.slice(-4).join(',');
     if (M.role === 'g') { p.rq = M.rq; p.rs = M.rsDone; }
   }
-  p.rm = M.rm; if (M.endInfo) p.w = M.endInfo.winner;
+  if (M.endInfo) p.w = M.endInfo.winner;
   send(p);
 }
 function onMatchMsg(d) {
   M.seenAt = now();
   if (d.k === 'bye') { M.oppQuit = true; return; }
+  if (d.k === 'room') return roomMsg(d);
+  if (d.k === 'go') return goRecv(d);
   if (d.k === 'core') return takeCore(d);
   if (d.k !== 'st') return;
   const pr = d;
   if (typeof pr.t === 'number') { M.lastRemT = pr.t; M.lastRemTAt = now(); }
   if (typeof pr.e === 'number' && pr.e > 0) { const r = now() - pr.e - (+pr.eh || 0); if (r > 0 && r < 5000) { M.rtt.push(r); if (M.rtt.length > 24) M.rtt.shift(); } }
-  if (typeof pr.rm === 'number') M.remRm = pr.rm;
-  if (M.role === 'g' && pr.gen === M.gen + 1 && pr.st === 'go' && M.st === 'end' && M.rm === M.gen) { M.gen = pr.gen; return startFight(); }   // rematch
-  if (pr.gen !== M.gen || !M.inp) return;
+  if (pr.gen !== M.gen || !M.inp || (M.st !== 'go' && M.st !== 'end')) return;   // (a match of ours that's on, or just over)
   M.rem = pr;
   const rs = 1 - M.side;
   if (pr.st === 'end') M.remEnd = { winner: pr.w === 1 ? 1 : 0 };
@@ -18803,13 +18985,38 @@ function onMatchMsg(d) {
   if (M.role === 'g') guestCheck(pr); else hostServe(pr);
 }
 function startFight() {
-  M.st = 'go'; M.rm = 0; M.remRm = 0;
+  M.st = 'go'; M.ready = M.remReady = false;
   resetLockstep();
-  const opts = { p1: M.ch[0], p2: M.ch[1], stage: stageOf(M.gen), mode: 'online', level: 1, online: api, me: M.side,
+  const opts = { p1: M.ch[0], p2: M.ch[1], stage: M.stage, mode: 'online', level: 1, online: api, me: M.side,
     tags: [M.nicks[0] || 'PLAYER', M.nicks[1] || 'PLAYER'], onEnd: r => finish(r) };
   BB.Scenes.go('fight', opts);
   matchSend();
 }
+// between matches, four times a second (whatever is on screen): who's ready, whether they're still there, and the
+// host starting the next match
+function roomPulse() {
+  if (!M || M.st === 'go') return;
+  const t = now();
+  if (t - M.seenAt > 30000) M.closed = true;
+  if ((M.closed || M.oppQuit) && M.st !== 'gone') {
+    const why = M.oppQuit ? 'left' : 'lost';
+    if (M.st === 'end') { M.st = 'gone'; M.why = why; if (BB.Scenes.name === 'oresult') BB.Scenes.cur.oppGone = why; return; }
+    return dropOpponent(why);
+  }
+  if (M.st === 'gone') return;
+  if (M.st === 'end') matchSend();                    // (they may still be finishing the fight: what they need to)
+  if (M.dirty || t - M.roomT > 1000) {
+    M.dirty = false; M.roomT = t;
+    send({ k: 'room', gen: M.gen, ready: M.ready, nick, ch: M.ch[M.side], stage: M.stages[M.side] });
+  }
+  if (M.role === 'h' && M.st === 'vs' && M.needGo && t - M.goT > 400) { send(goMsg()); M.goT = t; }
+  checkGo();
+}
+let autoPulse = true;
+setInterval(() => {
+  if (autoPulse) try { roomPulse(); } catch (e) { console.error(e); }
+  if (box && box.style.display !== 'none' && box.scene !== BB.Scenes.cur) hideBox();
+}, 250);
 // the fight scene's Fight, built with the match's own dice too (so both screens set it up exactly alike)
 function make(o) {
   const orig = Math.random;
@@ -18892,6 +19099,7 @@ function rttNow() { if (!M.rtt.length) return 160; const a = M.rtt.slice().sort(
 function tick(scene) {
   if (!M || !M.F) return;
   M.tickN++;
+  if (M.role === 'h' && M.needGo && M.tickN % 20 === 0) { if (M.rem && M.rem.gen === M.gen) M.needGo = false; else send(goMsg()); }   // (till they're in it)
   const t = now(), pads = BB.Input.pads;
   const own = pads.map(p => Object.assign({}, p.held));             // (put back after the frames have run)
   const raw = (scene.paused || M.st !== 'go') ? 0 : padBits(pads[0]);     // this device's own controls are pad 1
@@ -18951,32 +19159,48 @@ function endBy(why) {
 }
 function finish(r) {
   if (!M || M.st !== 'go') return;
-  M.st = 'end';
+  M.st = 'end'; M.dirty = true;
   const F = M.F, w = r && typeof r.winner === 'number' ? r.winner : 0;
   M.endInfo = { winner: w, char: F ? F.f[w].id : M.ch[w], alt: F ? !!F.f[w].alt : false, fatality: !!(r && r.fatality), wins: r && r.wins ? r.wins : [0, 0] };
   matchSend();
   BB.Scenes.go('oresult', { info: M.endInfo });
 }
-function wantRematch() {
-  if (!M || M.st !== 'end') return;
-  M.rm = M.gen; matchSend();
+function afterMatch(ready) {                          // from the result screen: back in the room (READY already, maybe)
+  if (M && M.st === 'end' && !M.closed && !M.oppQuit) {
+    M.st = 'room'; M.ready = !!ready; M.dirty = true;
+    BB.Scenes.go('oroom');
+    return roomPulse();
+  }
+  if (M && M.st !== 'gone') return BB.Scenes.go('oroom');
+  dropOpponent(M ? M.why || 'left' : 'left');
 }
-function resultTick() {                              // the result screen: rematch when both want one
-  if (!M) return;
-  if (M.tickN++ % 15 === 0) matchSend();
-  watchdog();
-  if (M.st === 'end' && M.role === 'h' && M.rm === M.gen && M.remRm === M.gen && !M.oppQuit && !M.closed) { M.gen++; startFight(); }
-}
-function leave(msg) {                                // out of the match, back to the online menu
+function dropOpponent(why) {                          // the other player has gone: a host's room stays open; anyone else goes back
   const m = M;
   M = null;
-  if (m && m.conn) {
-    try { if (m.conn.open) m.conn.send({ k: 'bye' }); } catch (e) { /* closed */ }
-    setTimeout(() => { try { m.conn.close(); } catch (e) { /* gone */ } }, 400);
+  if (m && m.conn) { safeSend(m.conn, { k: 'bye' }); closeLater(m.conn); }
+  const who = (m && m.nicks[1 - m.side]) || 'THEY';
+  if (HOST.on) {
+    retrack();                                        // (listed as open again)
+    note(who + (why === 'lost' ? ': CONNECTION LOST' : ' LEFT YOUR ROOM'));
+    if (BB.Scenes.name !== 'select' && BB.Scenes.name !== 'stage') BB.Scenes.go('oroom');
+    return;
   }
-  if (N.st === 'found') N.st = 'off';
-  toMenu(msg);
+  N.st = 'off';
+  if (m && m.kind === 'quick' && m.gen === 1 && m.st === 'vs') { note(who + ' LEFT. LOOKING AGAIN'); return BB.Scenes.go('osearch'); }
+  if (m && m.kind !== 'quick') return toMenu(why === 'lost' ? 'LOST THE CONNECTION TO THE ROOM' : who + ' CLOSED THE ROOM');
+  toMenu(who + (why === 'lost' ? ': CONNECTION LOST' : ' LEFT'));
 }
+function closeRoom() {                                // out of the room (a host closes it); no change of screen
+  const m = M;
+  M = null;
+  if (m && m.conn) { safeSend(m.conn, { k: 'bye' }); closeLater(m.conn); }
+  for (const c of N.pend) try { c.close(); } catch (e) { /* gone */ }
+  N.pend.clear();
+  if (HOST.on) { HOST.on = false; HOST.pw = ''; advertise(null); }
+  N.run++; closeCall();
+  if (['host', 'room', 'found', 'error'].includes(N.st)) N.st = 'off';
+}
+function leaveRoom(msg) { closeRoom(); toMenu(msg); }
 function menuNav(scene) {
   const P = BB.Input.pads[0].pr;
   if (P.esc) { scene.paused = false; BB.Audio.play('pause'); return; }
@@ -18986,7 +19210,7 @@ function menuNav(scene) {
 function menuPick(scene, i) {
   BB.Audio.play('select');
   if (i === 0) scene.paused = false;
-  else leave('YOU LEFT THE MATCH');
+  else leaveRoom('YOU LEFT THE MATCH');
 }
 function fightTap(scene, x, y) {
   if (!scene.paused) return;
@@ -19016,24 +19240,39 @@ function fightRender(ctx, scene) {
 
 // ------------------------------------------------------------------ the online scenes
 const UI = () => BB.UI;
-function header(ctx, title, bg) {
+function header(ctx, title, bg, noBack) {
   UI().drawBackdrop(ctx, bg || 'neon', 140, 0.72);
   T(ctx, title, W / 2, 6, { scale: 2, align: 'center', color: '#ffffff', grad: '#8fe3ff', outline: '#000' });
-  T(ctx, 'BACK', 8, 8, { color: '#8a80a0', shadow: '#000' });
+  if (!noBack) T(ctx, 'BACK', 8, 8, { color: '#8a80a0', shadow: '#000' });
 }
-function button(ctx, b, label, on, t, big) {
-  ctx.fillStyle = on ? 'rgba(255,226,58,0.22)' : 'rgba(10,8,20,0.8)'; ctx.fillRect(b[0], b[1], b[2], b[3]);
-  ctx.strokeStyle = on ? (t % 20 < 14 ? '#ffe23a' : '#ff8a1e') : '#5a5070'; ctx.lineWidth = 1; ctx.strokeRect(b[0] + 0.5, b[1] + 0.5, b[2] - 1, b[3] - 1);
+// a button. look: 'off' (not now), 'chosen' (this one of the two is picked, or you're READY)
+function button(ctx, b, label, on, t, big, look) {
+  const off = look === 'off', chosen = look === 'chosen';
+  ctx.fillStyle = chosen ? 'rgba(40,170,60,0.42)' : on ? 'rgba(255,226,58,0.22)' : 'rgba(10,8,20,0.8)'; ctx.fillRect(b[0], b[1], b[2], b[3]);
+  ctx.strokeStyle = on ? (t % 20 < 14 ? '#ffe23a' : '#ff8a1e') : chosen ? '#3fdc4a' : off ? '#2a2436' : '#5a5070';
+  ctx.lineWidth = 1; ctx.strokeRect(b[0] + 0.5, b[1] + 0.5, b[2] - 1, b[3] - 1);
   const sc = big ? 2 : 1;
-  T(ctx, label, b[0] + b[2] / 2, b[1] + Math.round((b[3] - 7 * sc) / 2), { scale: sc, align: 'center', color: on ? '#ffe23a' : '#ffffff', shadow: '#000' });
+  T(ctx, label, b[0] + b[2] / 2, b[1] + Math.round((b[3] - 7 * sc) / 2), { scale: sc, align: 'center', color: off ? '#4a4258' : chosen ? '#b8ffbf' : on ? '#ffe23a' : '#ffffff', shadow: '#000' });
+}
+function lockIcon(ctx, x, y, col) {                   // a little padlock: a private room
+  ctx.fillStyle = col || '#ffe23a';
+  ctx.fillRect(x, y + 3, 7, 5); ctx.fillRect(x + 1, y, 5, 1); ctx.fillRect(x + 1, y, 1, 3); ctx.fillRect(x + 5, y, 1, 3);
+  ctx.fillStyle = '#000'; ctx.fillRect(x + 3, y + 4, 1, 2);
 }
 function noteLine(ctx, y) {
   if (S.note && now() - S.noteT < 4000) {
     ctx.fillStyle = 'rgba(8,6,16,0.9)'; ctx.fillRect(0, y - 3, W, 13);
-    T(ctx, S.note, W / 2, y, { align: 'center', color: '#ff9a7a' });
+    T(ctx, S.note, W / 2, y, { align: 'center', color: S.good ? '#7dff8a' : '#ff9a7a' });
+    return true;
   }
+  return false;
 }
 const dots = t => '...'.slice(0, 1 + Math.floor(t / 20) % 3);
+function textDots(ctx, s, x, y, o, t) {          // centred text, then dots after it (without moving it about)
+  T(ctx, s, x, y, Object.assign({ align: 'center' }, o));
+  T(ctx, dots(t), x + BB.textWidth(s) / 2 + 1, y, Object.assign({}, o, { align: 'left' }));
+}
+const roomName = n => n + '\'S ROOM';
 const thumbs = {};
 function stageThumb(i) {                              // a stage's picture, small (drawn once)
   if (!thumbs[i]) {
@@ -19065,17 +19304,22 @@ function failLines() {
   if (N.why === 'lobby') return ['COULDN\'T JOIN THE LOBBY'].concat(again);
   return ['COULDN\'T REACH THE SERVER'].concat(again);
 }
+const loading = () => ['load', 'peer', 'join'].includes(N.st);
 
-// nickname: an ordinary text box over the screen, so a phone brings up its keyboard
+// typing (a nickname, a room's password): an ordinary text box over the screen, so a phone brings up its keyboard
 let box = null;
-function nickBox(show, scene) {
+function textBox(scene, o) {
   if (!box) {
     box = document.createElement('div');
     box.id = 'nickbox';
     box.innerHTML = '<input type="text" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done" aria-label="Nickname"><button type="button">OK</button>';
     document.getElementById('stage').appendChild(box);
     const inp = box.querySelector('input'), ok = box.querySelector('button');
-    inp.addEventListener('input', () => { const p = inp.selectionStart; inp.value = inp.value.toUpperCase(); try { inp.setSelectionRange(p, p); } catch (e) { /* fine */ } if (box.scene) box.scene.err = ''; });
+    inp.addEventListener('input', () => {
+      const v = inp.value.toUpperCase(), c = box.only ? v.replace(box.only, '') : v, p = Math.max(0, (inp.selectionStart || 0) - (v.length - c.length));
+      inp.value = c; try { inp.setSelectionRange(p, p); } catch (e) { /* fine */ }
+      if (box.scene) box.scene.err = '';
+    });
     inp.addEventListener('keydown', e => {
       e.stopPropagation();
       if (e.key === 'Enter') { e.preventDefault(); box.scene && box.scene.submit(); }
@@ -19083,79 +19327,147 @@ function nickBox(show, scene) {
     });
     ok.addEventListener('click', e => { e.preventDefault(); box.scene && box.scene.submit(); });
   }
-  box.scene = scene;
-  box.style.display = show ? 'flex' : 'none';
-  if (!show) { const i = box.querySelector('input'); if (document.activeElement === i) i.blur(); }
-  return box;
+  o = o || {};
+  const inp = box.querySelector('input'), ok = box.querySelector('button');
+  box.scene = scene; box.rect = o.rect || [60, 36, 200, 22]; box.only = o.only || null; box._k = '';
+  inp.maxLength = o.max || 12; inp.setAttribute('aria-label', o.label || 'Nickname');
+  ok.style.display = o.ok === false ? 'none' : '';
+  inp.value = o.value || '';
+  box.style.display = 'flex';
+  placeBox();
+  if (o.focus !== false) setTimeout(() => { if (box.scene === scene) try { inp.focus(); inp.select(); } catch (e) { /* fine */ } }, 60);
+  return inp;
 }
+function hideBox() {
+  if (!box) return;
+  box.style.display = 'none'; box.scene = null;
+  const i = box.querySelector('input'); if (document.activeElement === i) i.blur();
+}
+const boxValue = () => (box && box.querySelector('input').value || '').toUpperCase();
 function placeBox() {
   if (!box || box.style.display === 'none') return;
   const cv = document.getElementById('screen'), host = document.getElementById('stage');
-  const r = cv.getBoundingClientRect(), hr = host.getBoundingClientRect(), s = r.width / W;
-  const x = r.left - hr.left + 60 * s, y = r.top - hr.top + 36 * s, w = 200 * s, h = 22 * s;
+  const r = cv.getBoundingClientRect(), hr = host.getBoundingClientRect(), s = r.width / W, b = box.rect;
+  const x = r.left - hr.left + b[0] * s, y = r.top - hr.top + b[1] * s, w = b[2] * s, h = b[3] * s;
   const key = [x, y, w, h].map(Math.round).join();
   if (box._k === key) return;
   box._k = key;
   Object.assign(box.style, { left: Math.round(x) + 'px', top: Math.round(y) + 'px', width: Math.round(w) + 'px', height: Math.round(h) + 'px', fontSize: Math.max(14, Math.round(10 * s)) + 'px' });
 }
+const PW_ONLY = /[^A-Z0-9]/g;
+const pwProblem = pw => pw.length < 3 ? 'AT LEAST 3 LETTERS OR NUMBERS' : pw.length > 12 ? 'AT MOST 12' : /[^A-Z0-9]/.test(pw) ? 'ONLY LETTERS AND NUMBERS' : '';
+
+// keyboard choosing on a screen of buttons: arrows move through the keys in order
+function navKeys(scene, keys) {
+  if (!keys.includes(scene.k)) scene.k = keys[0];
+  const n = UI().nav();
+  let i = keys.indexOf(scene.k);
+  if (n.up || n.left) { i = (i + keys.length - 1) % keys.length; BB.Audio.play('move'); }
+  if (n.down || n.right) { i = (i + 1) % keys.length; BB.Audio.play('move'); }
+  scene.k = keys[i];
+  return n.ok && scene.t > 6;
+}
+const backPressed = () => BB.Input.pads[0].pr.esc;
+const hint = (ctx, s, y) => T(ctx, s, W / 2, y, { align: 'center', color: '#6f6680', shadow: '#000' });
+
+// a player's card in a room: who, which fighter, READY or not
+function playerCard(ctx, b, i, o, t) {
+  const [x, y, w, h] = b;
+  ctx.fillStyle = o.ready ? 'rgba(20,60,26,0.82)' : 'rgba(10,8,20,0.8)'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = o.ready ? '#3fdc4a' : o.you ? '#8a7a40' : '#3a3346'; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  if (o.empty) {
+    T(ctx, o.empty[0], x + w / 2, y + 30, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+    if (o.wait) textDots(ctx, o.empty[1], x + w / 2, y + 41, { color: '#cfc6e0', shadow: '#000' }, t);
+    else T(ctx, o.empty[1], x + w / 2, y + 41, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+    if (o.empty[2]) T(ctx, o.empty[2], x + w / 2, y + 60, { align: 'center', color: '#8a80a0', shadow: '#000' });
+    if (o.empty[3]) T(ctx, o.empty[3], x + w / 2, y + 69, { align: 'center', color: '#8a80a0', shadow: '#000' });
+    return;
+  }
+  T(ctx, o.nick, x + 5, y + 4, { color: o.you ? '#ffe23a' : '#ffffff', shadow: '#000' });
+  T(ctx, o.you ? 'YOU' : i ? 'GUEST' : 'HOST', x + w - 5, y + 4, { align: 'right', color: o.you ? '#ffe23a' : '#6f6680', shadow: '#000' });
+  const c = BB.CHARS[o.ch], left = i === 0, sx = left ? x + 30 : x + w - 30, cx = left ? x + 104 : x + 44;
+  ctx.save(); ctx.beginPath(); ctx.rect(x + 1, y + 12, w - 2, h - 13); ctx.clip();
+  BB.drawChar(ctx, o.ch, 'idle', Math.floor(t / 9) + i * 3, sx, y + h - 2, 1, left ? 1 : -1, o.alt ? o.ch + '_alt' : null);
+  ctx.restore();
+  T(ctx, c.name, cx, y + 22, { scale: 2, align: 'center', color: c.color, outline: '#000' });
+  const bb = [cx - 34, y + 46, 68, 16];
+  ctx.fillStyle = o.ready ? '#1d7a2c' : 'rgba(0,0,0,0.55)'; ctx.fillRect(bb[0], bb[1], bb[2], bb[3]);
+  ctx.strokeStyle = o.ready ? '#7dff8a' : '#3a3346'; ctx.strokeRect(bb[0] + 0.5, bb[1] + 0.5, bb[2] - 1, bb[3] - 1);
+  T(ctx, o.ready ? 'READY!' : 'NOT READY', cx, bb[1] + 5, { align: 'center', color: o.ready ? '#e8ffe9' : '#8a80a0', shadow: '#000' });
+}
+// both ready: who against whom, and where, for a moment before the fight
+function drawVS(ctx, t, title) {
+  const m = M, st = BB.STAGES[m.stage];
+  UI().drawBackdrop(ctx, st.id, 80, 0.55);
+  for (let i = 0; i < 2; i++) {
+    const id = m.ch[i], c = BB.CHARS[id], x = i ? 252 : 68, alt = i === 1 && m.ch[0] === m.ch[1] ? id + '_alt' : null;
+    BB.drawChar(ctx, id, 'idle', Math.floor(t / 9) + i * 3, x, 150, 1.5, i ? -1 : 1, alt);
+    T(ctx, m.nicks[i] + (i === m.side ? ' (YOU)' : ''), x, 36, { align: 'center', color: i === m.side ? '#ffe23a' : '#ffffff', outline: '#000' });
+    T(ctx, c.name, x, 48, { align: 'center', color: c.color, outline: '#000' });
+  }
+  T(ctx, 'VS', W / 2, 74, { scale: 4, align: 'center', color: '#ffe23a', grad: '#ff8a1e', outline: '#000' });
+  T(ctx, title, W / 2, 10, { scale: 2, align: 'center', color: '#ffffff', grad: '#8fe3ff', outline: '#000' });
+  T(ctx, st.name, W / 2, 166, { align: 'center', color: '#cfc6e0', outline: '#000' });
+}
+function errorScreen(ctx, title, B, t) {              // couldn't connect: why, and TRY AGAIN, or BACK (LEAVE, from a room)
+  header(ctx, title, BB.STAGES[pick.stage].id, !!B.leave);
+  BB.drawChar(ctx, pick.ch, 'idle', Math.floor(t / 9), 58, 156, 1.25, 1);
+  failLines().forEach((s, i) => T(ctx, s, 206, 34 + i * 12, { align: 'center', color: i ? '#cfc6e0' : '#ff9a7a', shadow: '#000' }));
+  button(ctx, B.retry, 'TRY AGAIN', true, t); button(ctx, B.back || B.leave, B.leave ? 'LEAVE' : 'BACK', false, t);
+}
 
 const scenes = {
   onick: (a) => ({
     t: 0, err: '',
-    enter() {
-      const b = nickBox(true, this), inp = b.querySelector('input');
-      inp.value = nick || ''; box._k = '';
-      setTimeout(() => { try { inp.focus(); inp.select(); } catch (e) { /* fine */ } }, 60);
-    },
+    enter() { textBox(this, { rect: [60, 36, 200, 22], max: 12, label: 'Nickname', value: nick || '' }); },
     submit() {
-      const inp = box.querySelector('input'), why = nickProblem(inp.value);
+      const v = boxValue(), why = nickProblem(v);
       if (why) { this.err = why; BB.Audio.play('back'); return; }
-      setNick(inp.value); BB.Audio.play('select');
-      nickBox(false); BB.Scenes.go('online');
+      setNick(v); BB.Audio.play('select');
+      hideBox(); BB.Scenes.go('online');
     },
-    cancel() { nickBox(false); BB.Audio.play('back'); BB.Scenes.go(a.first || !nick ? 'menu' : 'online'); },
-    update() { this.t++; placeBox(); if (BB.Scenes.cur !== this) nickBox(false); },
+    cancel() { hideBox(); BB.Audio.play('back'); BB.Scenes.go(a.first || !nick ? 'menu' : 'online'); },
+    update() { this.t++; placeBox(); },
     tap(x, y) { if (inBox(x, y, [6, 4, 40, 14])) this.cancel(); },
     render(ctx) {
       header(ctx, a.first || !nick ? 'CHOOSE A NICKNAME' : 'CHANGE NICKNAME');
       T(ctx, '3 TO 12 LETTERS OR NUMBERS', W / 2, 66, { align: 'center', color: '#cfc6e0', shadow: '#000' });
       T(ctx, 'OTHER PLAYERS SEE IT. KEEP IT FRIENDLY!', W / 2, 78, { align: 'center', color: '#8a80a0', shadow: '#000' });
       if (this.err) T(ctx, this.err, W / 2, 94, { align: 'center', color: '#ff5a4a', outline: '#000' });
-      T(ctx, BB.Input.touch ? 'TYPE IT, THEN TAP OK' : 'TYPE IT, THEN PRESS ENTER', W / 2, 168, { align: 'center', color: '#8a80a0', shadow: '#000' });
+      hint(ctx, BB.Input.touch ? 'TYPE IT, THEN TAP OK' : 'TYPE IT, THEN PRESS ENTER', 168);
       placeBox();
     },
   }),
 
-  // the online menu: your fighter, your stage, QUICK MATCH
+  // the online menu: your fighter, your stage, and three ways to play
   online: () => ({
-    t: 0, sel: 2,
-    enter() { BB.Audio.music('menu'); loadLibs().catch(() => {}); if (N.st !== 'found') cancelSearch(); },   // (fetch the libraries early)
-    items: ['fighter', 'stage', 'quick', 'nick'],
-    boxes() { return { fighter: [8, 38, 148, 92], stage: [164, 38, 148, 92], quick: [60, 136, 200, 20], nick: [236, 21, 80, 13] }; },
+    t: 0, k: 'quick',
+    enter() { hideBox(); BB.Audio.music('menu'); loadLibs().catch(() => {}); if (!inRoom()) stopLooking(); },   // (fetch the libraries early)
+    keys: ['fighter', 'stage', 'quick', 'create', 'find', 'nick'],
+    boxes() { return { fighter: [8, 38, 148, 92], stage: [164, 38, 148, 92], quick: [8, 136, 100, 18], create: [110, 136, 100, 18], find: [212, 136, 100, 18], nick: [236, 21, 80, 13] }; },
     act(k) {
       BB.Audio.play('select');
       if (k === 'fighter') return BB.Scenes.go('select', { mode: 'online', cur: Math.max(0, BB.CHAR_IDS.indexOf(pick.ch)) });
       if (k === 'stage') return BB.Scenes.go('stage', { mode: 'online', p1: pick.ch, sel: pick.stage });
       if (k === 'nick') return BB.Scenes.go('onick', {});
       if (k === 'quick') return BB.Scenes.go('osearch');
+      if (k === 'create') return BB.Scenes.go('ocreate');
+      if (k === 'find') return BB.Scenes.go('orooms');
     },
     update() {
       this.t++;
-      const n = UI().nav(), k = this.items.length;
-      if (n.up || n.left) { this.sel = (this.sel + k - 1) % k; BB.Audio.play('move'); }
-      if (n.down || n.right) { this.sel = (this.sel + 1) % k; BB.Audio.play('move'); }
-      if (n.ok && this.t > 6) this.act(this.items[this.sel]);
-      if (BB.Input.pads[0].pr.esc) { BB.Audio.play('back'); this.exit(); }
+      if (navKeys(this, this.keys)) this.act(this.k);
+      if (backPressed()) { BB.Audio.play('back'); this.exit(); }
     },
     exit() { shutdown(); BB.Scenes.go('menu'); },
     tap(x, y) {
       if (inBox(x, y, [6, 4, 40, 14])) { BB.Audio.play('back'); return this.exit(); }
       const B = this.boxes();
-      for (const k of this.items) if (inBox(x, y, B[k])) { this.sel = this.items.indexOf(k); return this.act(k); }
+      for (const k of this.keys) if (inBox(x, y, B[k])) { this.k = k; return this.act(k); }
     },
     render(ctx) {
       header(ctx, 'PLAY ONLINE');
-      const B = this.boxes(), on = k => this.items[this.sel] === k, blink = this.t % 20 < 14;
+      const B = this.boxes(), on = k => this.k === k, blink = this.t % 20 < 14;
       T(ctx, 'YOU: ', 8, 25, { color: '#8a80a0', shadow: '#000' });
       T(ctx, nick || '?', 8 + BB.textWidth('YOU: '), 25, { color: '#ffe23a', shadow: '#000' });
       button(ctx, B.nick, 'CHANGE NAME', on('nick'), this.t);
@@ -19179,30 +19491,32 @@ const scenes = {
       ctx.drawImage(stageThumb(pick.stage), sb[0] + 10, sb[1] + 13);
       ctx.strokeStyle = '#000'; ctx.strokeRect(sb[0] + 9.5, sb[1] + 12.5, 129, 73);
       T(ctx, BB.STAGES[pick.stage].name, sb[0] + sb[2] / 2, sb[1] + 79, { align: 'center', color: '#ffffff', outline: '#000' });
-      button(ctx, B.quick, 'QUICK MATCH', on('quick'), this.t, true);
-      T(ctx, 'PAIRS YOU WITH THE NEXT PLAYER WHO\'S LOOKING', W / 2, 160, { align: 'center', color: '#8a80a0', shadow: '#000' });
-      T(ctx, BB.Input.touch ? 'TAP TO CHOOSE' : 'ARROWS CHOOSE · ENTER OK · ESC BACK', W / 2, 171, { align: 'center', color: '#6f6680', shadow: '#000' });
+      button(ctx, B.quick, 'QUICK MATCH', on('quick'), this.t);
+      button(ctx, B.create, 'CREATE ROOM', on('create'), this.t);
+      button(ctx, B.find, 'FIND A ROOM', on('find'), this.t);
+      const say = { quick: 'PAIRS YOU WITH THE NEXT PLAYER WHO\'S LOOKING', create: 'OPEN A ROOM: PUBLIC, OR PRIVATE WITH A PASSWORD',
+        find: 'JOIN A ROOM ANOTHER PLAYER HAS OPENED', nick: 'THE NAME OTHER PLAYERS SEE' }[this.k] || 'PICK YOUR FIGHTER AND STAGE, THEN HOW TO PLAY';
+      T(ctx, say, W / 2, 160, { align: 'center', color: '#8a80a0', shadow: '#000' });
+      hint(ctx, BB.Input.touch ? 'TAP TO CHOOSE' : 'ARROWS CHOOSE · ENTER OK · ESC BACK', 171);
       noteLine(ctx, 171);
     },
   }),
 
-  // QUICK MATCH: getting a peer ID, waiting in the lobby, pairing up; then a moment of VS before the fight
+  // QUICK MATCH: getting a peer ID, waiting in the lobby, pairing up (then the room scene: VS, and the fight)
   osearch: () => ({
     t: 0,
-    enter() { BB.Audio.music('menu'); quickMatch(); },
+    enter() { hideBox(); BB.Audio.music('menu'); quickMatch(); },
     update() {
       this.t++;
       if (this.t % 30 === 0) pairUp();               // (someone who never calls is given up on after a while)
-      if (M && M.st === 'wait' && M.closed) { M = null; N.st = 'off'; note('THEY LEFT. LOOKING AGAIN'); quickMatch(); return; }
-      if (M && M.st === 'wait') { if (++M.vsT >= 90 || now() - M.vsAt > 4000) startFight(); return; }   // VS, then FIGHT
       const P = BB.Input.pads[0].pr;
       if (N.st === 'error') { if ((P.st || P.p) && this.t > 10) { BB.Audio.play('select'); quickMatch(); } if (P.esc || P.k) this.back(); return; }
       if (P.esc || P.k) this.back();
     },
     back() {
       BB.Audio.play('back');
-      if (M) return leave();
-      cancelSearch(); BB.Scenes.go('online');
+      if (M) return leaveRoom();
+      stopLooking(); BB.Scenes.go('online');
     },
     buttons() { return N.st === 'error' ? { retry: [118, 148, 92, 17], back: [218, 148, 92, 17] } : { back: [156, 148, 100, 17] }; },
     tap(x, y) {
@@ -19211,15 +19525,10 @@ const scenes = {
       if (B.retry && inBox(x, y, B.retry)) { BB.Audio.play('select'); quickMatch(); }
     },
     render(ctx) {
-      if (M && M.st === 'wait') return this.vs(ctx);
-      header(ctx, 'QUICK MATCH', BB.STAGES[pick.stage].id);
       const B = this.buttons(), cx = 206;
-      BB.drawChar(ctx, pick.ch, N.st === 'error' ? 'idle' : 'idle', Math.floor(this.t / 9), 58, 156, 1.25, 1);
-      if (N.st === 'error') {
-        failLines().forEach((s, i) => T(ctx, s, cx, 34 + i * 12, { align: 'center', color: i ? '#cfc6e0' : '#ff9a7a', shadow: '#000' }));
-        button(ctx, B.retry, 'TRY AGAIN', true, this.t); button(ctx, B.back, 'BACK', false, this.t);
-        return;
-      }
+      if (N.st === 'error') return errorScreen(ctx, 'QUICK MATCH', B, this.t);
+      header(ctx, 'QUICK MATCH', BB.STAGES[pick.stage].id);
+      BB.drawChar(ctx, pick.ch, 'idle', Math.floor(this.t / 9), 58, 156, 1.25, 1);
       const opp = N.partner && N.partner.nick, others = Math.max(0, N.list.length - 1);
       const line = N.st === 'call' ? 'CALLING ' + (opp || 'A PLAYER') : N.st === 'answer' ? 'A PLAYER IS CALLING' : N.st === 'found' ? 'FOUND ONE!' : 'LOOKING FOR AN OPPONENT';
       T(ctx, line, cx, 30, { align: 'center', color: '#ffe23a', outline: '#000' });
@@ -19236,63 +19545,326 @@ const scenes = {
       button(ctx, B.back, 'CANCEL', false, this.t);
       noteLine(ctx, 136);
     },
-    vs(ctx) {                                        // paired: who against whom, and where
-      const m = M, st = BB.STAGES[stageOf(1)];
-      UI().drawBackdrop(ctx, st.id, 80, 0.55);
-      for (let i = 0; i < 2; i++) {
-        const id = m.ch[i], c = BB.CHARS[id], x = i ? 252 : 68, alt = i === 1 && m.ch[0] === m.ch[1] ? id + '_alt' : null;
-        BB.drawChar(ctx, id, 'idle', Math.floor(this.t / 9) + i * 3, x, 150, 1.5, i ? -1 : 1, alt);
-        T(ctx, m.nicks[i] + (i === m.side ? ' (YOU)' : ''), x, 36, { align: 'center', color: i === m.side ? '#ffe23a' : '#ffffff', outline: '#000' });
-        T(ctx, c.name, x, 48, { align: 'center', color: c.color, outline: '#000' });
+  }),
+
+  // CREATE ROOM: public, or private with a password
+  ocreate: () => ({
+    t: 0, k: 'create', lock: S.lock, err: '',
+    enter() { BB.Audio.music('menu'); this.sync(true); },
+    sync(first) {                                    // the password box is there only for a private room
+      if (this.lock) { if (!box || box.scene !== this || box.style.display === 'none') textBox(this, { rect: [100, 75, 150, 21], max: 12, label: 'Room password', only: PW_ONLY, value: S.pw, focus: !first || !BB.Input.touch }); }
+      else hideBox();
+    },
+    keys: ['public', 'private', 'create', 'back'],
+    boxes() { return { public: [40, 30, 116, 20], private: [164, 30, 116, 20], create: [60, 150, 96, 18], back: [164, 150, 96, 18] }; },
+    act(k) {
+      if (k === 'public' || k === 'private') { this.lock = k === 'private'; this.err = ''; BB.Audio.play('move'); this.sync(); return; }
+      if (k === 'back') return this.cancel();
+      this.submit();
+    },
+    submit() {
+      const pw = this.lock ? boxValue() : '', why = this.lock ? pwProblem(pw) : '';
+      if (why) { this.err = why; BB.Audio.play('back'); return; }
+      S.lock = this.lock; S.pw = pw;
+      hideBox(); BB.Audio.play('select');
+      createRoom(this.lock, pw);
+      BB.Scenes.go('oroom');
+    },
+    cancel() { hideBox(); BB.Audio.play('back'); BB.Scenes.go('online'); },
+    update() {
+      this.t++; placeBox();
+      if (navKeys(this, this.keys)) this.act(this.k);
+      if (backPressed()) this.cancel();
+    },
+    tap(x, y) {
+      if (inBox(x, y, [6, 4, 40, 14])) return this.cancel();
+      const B = this.boxes();
+      for (const k of this.keys) if (inBox(x, y, B[k])) { this.k = k; return this.act(k); }
+    },
+    render(ctx) {
+      header(ctx, 'CREATE A ROOM');
+      const B = this.boxes();
+      button(ctx, B.public, 'PUBLIC', this.k === 'public', this.t, false, this.lock ? '' : 'chosen');
+      button(ctx, B.private, 'PRIVATE', this.k === 'private', this.t, false, this.lock ? 'chosen' : '');
+      lockIcon(ctx, Math.round(B.private[0] + B.private[2] / 2 - BB.textWidth('PRIVATE') / 2 - 11), B.private[1] + 6, this.lock ? '#b8ffbf' : '#8a80a0');
+      const say = (s, y, col) => T(ctx, s, W / 2, y, { align: 'center', color: col || '#cfc6e0', shadow: '#000' });
+      if (!this.lock) {
+        say('ANYONE CAN JOIN IT FROM FIND A ROOM.', 62);
+        say('THE FIRST PLAYER TO JOIN FIGHTS YOU.', 74, '#8a80a0');
+      } else {
+        say('IT SHOWS IN FIND A ROOM WITH A LOCK.', 58);
+        T(ctx, 'PASSWORD:', 95, 82, { align: 'right', color: '#ffe23a', shadow: '#000' });
+        say('3 TO 12 LETTERS OR NUMBERS. TELL IT TO', 102, '#8a80a0');
+        say('THE FRIEND YOU WANT TO PLAY.', 111, '#8a80a0');
+        if (this.err) say(this.err, 122, '#ff5a4a');
+        placeBox();
       }
-      T(ctx, 'VS', W / 2, 74, { scale: 4, align: 'center', color: '#ffe23a', grad: '#ff8a1e', outline: '#000' });
-      T(ctx, 'FOUND AN OPPONENT!', W / 2, 10, { scale: 2, align: 'center', color: '#ffffff', grad: '#8fe3ff', outline: '#000' });
-      T(ctx, st.name, W / 2, 166, { align: 'center', color: '#cfc6e0', outline: '#000' });
+      T(ctx, 'YOU: ' + BB.CHARS[pick.ch].name + ' · STAGE: ' + BB.STAGES[pick.stage].name, W / 2, 136, { align: 'center', color: '#6f6680', shadow: '#000' });
+      button(ctx, B.create, 'CREATE', this.k === 'create', this.t, false);
+      button(ctx, B.back, 'BACK', this.k === 'back', this.t, false);
+      hint(ctx, BB.Input.touch ? 'TAP TO CHOOSE' : 'ARROWS CHOOSE · ENTER OK · ESC BACK', 171);
     },
   }),
 
-  // the end of an online match: rematch (both have to want one) or back to the online menu
-  oresult: (r) => ({
-    t: 0, sel: 0, oppGone: r.why || '',
-    enter() { BB.Input.twoP = false; BB.Audio.music('menu'); },
-    items() { return this.oppGone ? ['BACK TO ONLINE MENU'] : ['REMATCH', 'BACK TO ONLINE MENU']; },
-    pick(i) {
-      const it = this.items()[i];
+  // FIND A ROOM: the open rooms in the lobby
+  orooms: () => ({
+    t: 0, k: '', top: 0, auto: true,
+    enter() { hideBox(); BB.Audio.music('menu'); if (N.st !== 'browse' && N.st !== 'enter') browseRooms(); },
+    keys() { return N.st === 'error' ? ['retry', 'back'] : N.rooms.map(r => r.peer).concat(['create', 'back']); },
+    boxes() { return N.st === 'error' ? { retry: [118, 148, 92, 17], back: [218, 148, 92, 17] } : { create: [8, 150, 148, 18], back: [164, 150, 148, 18] }; },
+    rowBox(i) { return [8, 33 + i * 20, 304, 18]; },
+    join(r) {
+      if (N.st !== 'browse') return;
+      if (r.full) { note('THAT ROOM IS FULL'); BB.Audio.play('back'); return; }
       BB.Audio.play('select');
-      if (it === 'REMATCH') wantRematch();
-      else leave();
+      if (r.lock) return BB.Scenes.go('opass', { room: r });
+      joinRoom(r, '');
+    },
+    act(k) {
+      if (k === 'back') { BB.Audio.play('back'); stopLooking(); return BB.Scenes.go('online'); }
+      if (k === 'create') { BB.Audio.play('select'); return BB.Scenes.go('ocreate'); }
+      if (k === 'retry') { BB.Audio.play('select'); return browseRooms(); }
+      const r = N.rooms.find(e => e.peer === k);
+      if (r) this.join(r);
     },
     update() {
       this.t++;
-      resultTick();
-      if (M && (M.oppQuit || M.closed) && !this.oppGone) this.oppGone = 'left';
+      const keys = this.keys();
+      if (!this.k || !keys.includes(this.k) || (this.auto && N.rooms.length && this.k === 'create')) this.k = keys[0];   // (the first room, once there is one)
+      if (N.st === 'enter') { if (backPressed()) { closeCall(); N.st = 'browse'; BB.Audio.play('back'); } return; }
+      const was = this.k;
+      if (navKeys(this, keys)) this.act(this.k);
+      if (this.k !== was) this.auto = false;
+      if (backPressed()) this.act('back');
+      const i = N.rooms.findIndex(r => r.peer === this.k);   // (the list scrolls to keep the chosen room in view)
+      if (i >= 0) this.top = clamp(this.top, i - 4, i);
+      this.top = clamp(this.top, 0, Math.max(0, N.rooms.length - 5));
+    },
+    tap(x, y) {
+      if (inBox(x, y, [6, 4, 40, 14])) return this.act('back');
+      if (N.st === 'enter') return;
+      const B = this.boxes();
+      for (const k of Object.keys(B)) if (inBox(x, y, B[k])) { this.k = k; return this.act(k); }
+      if (N.st !== 'browse') return;
+      for (let i = 0; i < 5; i++) {
+        const r = N.rooms[this.top + i];
+        if (r && inBox(x, y, this.rowBox(i))) { this.k = r.peer; this.auto = false; return this.join(r); }
+      }
+      if (N.rooms.length > 5 && inBox(x, y, [0, 132, W, 16])) this.top = (this.top + 5) >= N.rooms.length ? 0 : this.top + 5;   // (more rooms)
+    },
+    render(ctx) {
+      const B = this.boxes();
+      if (N.st === 'error') return errorScreen(ctx, 'FIND A ROOM', B, this.t);
+      header(ctx, 'FIND A ROOM');
+      const rooms = N.rooms, open = rooms.filter(r => !r.full).length;
+      if (loading()) {
+        textDots(ctx, 'LOOKING FOR ROOMS', W / 2, 70, { color: '#ffe23a', outline: '#000' }, this.t);
+      } else if (!rooms.length) {
+        T(ctx, 'NO ROOMS ARE OPEN RIGHT NOW', W / 2, 62, { align: 'center', color: '#ffe23a', outline: '#000' });
+        T(ctx, 'CREATE ONE AND A FRIEND CAN JOIN IT,', W / 2, 80, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+        T(ctx, 'OR TRY QUICK MATCH.', W / 2, 90, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+        T(ctx, 'NEW ROOMS SHOW UP HERE BY THEMSELVES.', W / 2, 108, { align: 'center', color: '#6f6680', shadow: '#000' });
+      } else {
+        T(ctx, open + (open === 1 ? ' ROOM OPEN' : ' ROOMS OPEN') + (rooms.length > open ? ' · ' + (rooms.length - open) + ' FULL' : ''), W / 2, 23, { align: 'center', color: '#8fe3ff', shadow: '#000' });
+        for (let i = 0; i < 5; i++) {
+          const r = rooms[this.top + i];
+          if (!r) break;
+          const b = this.rowBox(i), on = this.k === r.peer, busy = N.st === 'enter' && N.target && N.target.peer === r.peer;
+          ctx.fillStyle = on ? 'rgba(255,226,58,0.16)' : 'rgba(10,8,20,0.8)'; ctx.fillRect(b[0], b[1], b[2], b[3]);
+          ctx.strokeStyle = on ? (this.t % 20 < 14 ? '#ffe23a' : '#ff8a1e') : '#3a3346'; ctx.lineWidth = 1; ctx.strokeRect(b[0] + 0.5, b[1] + 0.5, b[2] - 1, b[3] - 1);
+          const ty = b[1] + 6, dim = r.full ? '#6f6680' : null;
+          if (r.lock) lockIcon(ctx, b[0] + 6, b[1] + 5, dim || '#ffe23a');
+          T(ctx, roomName(r.nick), b[0] + 18, ty, { color: dim || '#ffffff', shadow: '#000' });
+          T(ctx, BB.CHARS[r.ch].name, b[0] + 144, ty, { color: dim || BB.CHARS[r.ch].color, shadow: '#000' });
+          T(ctx, BB.STAGES[r.stage].name, b[0] + 186, ty, { color: dim || '#8a80a0', shadow: '#000' });
+          T(ctx, busy ? dots(this.t) : r.full ? 'FULL' : 'JOIN', b[0] + b[2] - 6, ty, { align: 'right', color: r.full ? '#ff9a7a' : on ? '#ffe23a' : '#3fdc4a', shadow: '#000' });
+        }
+        if (rooms.length > 5) T(ctx, 'ROOMS ' + (this.top + 1) + '-' + Math.min(rooms.length, this.top + 5) + ' OF ' + rooms.length + (BB.Input.touch ? ' · TAP HERE FOR MORE' : ' · ARROWS FOR MORE'), W / 2, 137, { align: 'center', color: '#8a80a0', shadow: '#000' });
+      }
+      button(ctx, B.create, 'CREATE A ROOM', this.k === 'create', this.t);
+      button(ctx, B.back, 'BACK', this.k === 'back', this.t);
+      if (N.st === 'enter' && N.target) {
+        ctx.fillStyle = 'rgba(6,4,14,0.86)'; ctx.fillRect(0, 140, W, 40);
+        textDots(ctx, 'JOINING ' + roomName(N.target.nick), W / 2, 152, { color: '#ffe23a', outline: '#000' }, this.t);
+        hint(ctx, BB.Input.touch ? '' : 'ESC TO STOP', 166);
+      } else if (!noteLine(ctx, 171)) hint(ctx, BB.Input.touch ? 'TAP A ROOM TO JOIN IT' : 'ARROWS CHOOSE · ENTER JOINS · ESC BACK', 171);
+    },
+  }),
+
+  // a private room's password
+  opass: (a) => ({
+    t: 0, err: a.err || '',
+    enter() { BB.Audio.music('menu'); textBox(this, { rect: [60, 64, 200, 22], max: 12, label: 'Room password', only: PW_ONLY, value: '' }); },
+    submit() {
+      if (N.st === 'enter') return;
+      if (N.st !== 'browse') { hideBox(); return BB.Scenes.go('orooms'); }   // (the room list went away: start it again)
+      const pw = boxValue(), why = pwProblem(pw);
+      if (why) { this.err = why; BB.Audio.play('back'); return; }
+      this.err = ''; BB.Audio.play('select');
+      joinRoom(a.room, pw);
+    },
+    cancel() {
+      hideBox(); BB.Audio.play('back');
+      if (N.st === 'enter') { closeCall(); N.st = 'browse'; }
+      BB.Scenes.go('orooms');
+    },
+    update() { this.t++; placeBox(); if (backPressed()) this.cancel(); },
+    tap(x, y) { if (inBox(x, y, [6, 4, 40, 14]) || inBox(x, y, [116, 150, 88, 18])) this.cancel(); },
+    render(ctx) {
+      header(ctx, 'PRIVATE ROOM');
+      const r = a.room, name = roomName(r.nick), w = BB.textWidth(name);
+      lockIcon(ctx, W / 2 - w / 2 - 11, 29, '#ffe23a');
+      T(ctx, name, W / 2, 30, { align: 'center', color: '#ffe23a', outline: '#000' });
+      T(ctx, BB.CHARS[r.ch].name + ' · ' + BB.STAGES[r.stage].name, W / 2, 41, { align: 'center', color: '#8a80a0', shadow: '#000' });
+      T(ctx, 'TYPE THE ROOM\'S PASSWORD', W / 2, 53, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+      if (this.err) T(ctx, this.err, W / 2, 96, { align: 'center', color: '#ff5a4a', outline: '#000' });
+      if (N.st === 'enter') textDots(ctx, 'JOINING', W / 2, 110, { color: '#ffe23a', outline: '#000' }, this.t);
+      button(ctx, [116, 150, 88, 18], 'BACK', false, this.t);
+      hint(ctx, BB.Input.touch ? 'TYPE IT, THEN TAP OK' : 'TYPE IT, THEN PRESS ENTER', 171);
+      placeBox();
+    },
+  }),
+
+  // a room: both players, their fighters, READY; the VS card once both are ready
+  oroom: () => ({
+    t: 0, k: 'ready',
+    enter() { hideBox(); BB.Audio.music('menu'); BB.Input.twoP = false; },
+    keys() {
+      if (!M && HOST.on && N.st === 'error') return ['retry', 'leave'];
+      const k = M ? ['ready', 'fighter'] : ['fighter'];
+      if (!M || M.role === 'h' || M.kind === 'quick') k.push('stage');
+      return k.concat(['leave']);
+    },
+    boxes() {
+      if (!M && HOST.on && N.st === 'error') return { retry: [118, 148, 92, 17], leave: [218, 148, 92, 17] };
+      return { ready: [8, 133, 112, 20], fighter: [124, 133, 60, 20], stage: [188, 133, 56, 20], leave: [248, 133, 64, 20] };
+    },
+    act(k) {
+      if (k === 'ready') {
+        if (!M || M.st !== 'room') return;
+        M.ready = !M.ready; M.dirty = true;
+        BB.Audio.play(M.ready ? 'select' : 'back');
+        return roomPulse();
+      }
+      if (k === 'fighter' || k === 'stage') {
+        if (M && M.st !== 'room') return;
+        if (!this.keys().includes(k)) return;
+        if (M && M.ready) { M.ready = false; M.dirty = true; roomPulse(); }   // (not ready while choosing)
+        BB.Audio.play('select');
+        return k === 'fighter' ? BB.Scenes.go('select', { mode: 'online', cur: Math.max(0, BB.CHAR_IDS.indexOf(pick.ch)) })
+          : BB.Scenes.go('stage', { mode: 'online', p1: pick.ch, sel: pick.stage });
+      }
+      if (k === 'retry') { BB.Audio.play('select'); return createRoom(HOST.lock, HOST.pw); }
+      if (k === 'leave') { BB.Audio.play('back'); return leaveRoom(HOST.on ? 'YOU CLOSED YOUR ROOM' : 'YOU LEFT THE ROOM'); }
+    },
+    update() {
+      this.t++;
+      if (M && M.st === 'vs') return vsStep();
+      if (M && M.st !== 'room') return;
+      if (navKeys(this, this.keys())) this.act(this.k);
+      if (backPressed()) { if (this.k === 'leave') this.act('leave'); else { this.k = 'leave'; BB.Audio.play('move'); } }   // (Esc twice leaves)
+    },
+    tap(x, y) {
+      if (M && M.st !== 'room') return;
+      const B = this.boxes(), keys = this.keys();
+      for (const k of keys) if (B[k] && inBox(x, y, B[k])) { this.k = k; return this.act(k); }
+    },
+    render(ctx) {
+      const m = M, t = this.t;
+      if (m && m.st === 'vs') return drawVS(ctx, t, m.kind === 'quick' && m.gen === 1 ? 'FOUND AN OPPONENT!' : 'BOTH READY!');
+      const B = this.boxes();
+      if (!m && HOST.on && N.st === 'error') return errorScreen(ctx, 'YOUR ROOM', B, t);
+      const quick = m && m.kind === 'quick', lock = m ? m.kind === 'private' : HOST.lock;
+      const stage = m ? nextStage() : pick.stage, hostNick = m ? m.nicks[0] : nick;
+      header(ctx, quick ? 'QUICK MATCH' : roomName(hostNick), BB.STAGES[stage].id, true);
+      const sub = (quick ? '' : lock ? 'PRIVATE ROOM · ' : 'PUBLIC ROOM · ') + 'STAGE: ' + BB.STAGES[stage].name, sw = BB.textWidth(sub);
+      if (lock) lockIcon(ctx, W / 2 - sw / 2 - 11, 22, '#ffe23a');
+      T(ctx, sub, W / 2, 23, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+      // the two cards: host on the left, guest on the right
+      const me = m ? m.side : 0;
+      for (let i = 0; i < 2; i++) {
+        const b = [i ? 164 : 8, 32, 148, 84];
+        if (!m && i === 1) {
+          const opening = loading();
+          playerCard(ctx, b, 1, { empty: opening ? ['OPENING', 'YOUR ROOM'] : ['WAITING FOR', 'A PLAYER'], wait: true }, t);
+          continue;
+        }
+        const you = i === me, ch = m ? m.ch[i] : pick.ch;
+        playerCard(ctx, b, i, { nick: m ? m.nicks[i] : nick, ch, you, ready: m ? (you ? m.ready : m.remReady) : false, alt: i === 1 && m && m.ch[0] === m.ch[1] }, t);
+      }
+      // what's happening
+      let s = '', col = '#cfc6e0', wait = false;
+      if (!m) {
+        if (loading()) { s = 'OPENING YOUR ROOM'; wait = true; }
+        else if (HOST.lock) { s = 'PASSWORD: ' + HOST.pw + ' · TELL IT TO A FRIEND'; col = '#ffe23a'; }
+        else { s = 'YOUR ROOM IS OPEN. WAITING FOR A PLAYER'; wait = true; }
+      } else {
+        const them = m.nicks[1 - me] || 'THEY';
+        if (m.ready && m.remReady) { s = 'BOTH READY!'; col = '#3fdc4a'; }
+        else if (m.ready) { s = 'WAITING FOR ' + them + ' TO GET READY'; wait = true; }
+        else if (m.remReady) { s = them + ' IS READY! ARE YOU?'; col = '#3fdc4a'; }
+        else s = (BB.Input.touch ? 'TAP' : 'PRESS') + ' READY WHEN YOU WANT TO FIGHT';
+      }
+      if (wait) textDots(ctx, s, W / 2, 120, { color: col, shadow: '#000' }, t);
+      else T(ctx, s, W / 2, 120, { align: 'center', color: col, shadow: '#000' });
+      // the buttons
+      const keys = this.keys(), on = k => this.k === k;
+      if (m) button(ctx, B.ready, m.ready ? 'READY!' : 'READY', on('ready'), t, true, m.ready ? 'chosen' : '');
+      else button(ctx, B.ready, 'READY', false, t, true, 'off');
+      button(ctx, B.fighter, 'FIGHTER', on('fighter'), t);
+      button(ctx, B.stage, 'STAGE', on('stage'), t, false, keys.includes('stage') ? '' : 'off');
+      button(ctx, B.leave, 'LEAVE', on('leave'), t);
+      const tip = m && m.ready ? (BB.Input.touch ? 'TAP READY AGAIN IF YOU\'RE NOT' : 'PRESS READY AGAIN IF YOU\'RE NOT')
+        : quick ? 'THE STAGE TAKES TURNS: YOURS, THEN THEIRS' : (m && m.role === 'g') ? 'THE HOST PICKS THE STAGE'
+          : (BB.Input.touch ? 'TAP TO CHOOSE' : 'ARROWS CHOOSE · ENTER OK · ESC TWICE LEAVES');
+      if (!noteLine(ctx, 166)) hint(ctx, tip, 162);
+    },
+  }),
+
+  // the end of an online match: READY for another (back in the room), or leave
+  oresult: (r) => ({
+    t: 0, sel: 0, oppGone: r.why || '',
+    enter() { hideBox(); BB.Input.twoP = false; BB.Audio.music('menu'); },
+    items() {
+      if (this.oppGone || !M || M.st === 'gone') return [HOST.on ? 'BACK TO YOUR ROOM' : 'BACK TO ONLINE MENU'];
+      return ['READY FOR MORE', 'GO TO THE ROOM', 'LEAVE'];
+    },
+    pick(i) {
+      const it = this.items()[i];
+      BB.Audio.play('select');
+      if (it === 'READY FOR MORE') return afterMatch(true);
+      if (it === 'LEAVE') return leaveRoom(HOST.on ? 'YOU CLOSED YOUR ROOM' : 'YOU LEFT THE ROOM');
+      afterMatch(false);
+    },
+    update() {
+      this.t++;
+      if (M && M.st === 'gone' && !this.oppGone) this.oppGone = M.why || 'left';
       const k = this.items().length, n = UI().nav();
       if (this.sel >= k) this.sel = 0;
-      if (n.up || n.down) { this.sel = (this.sel + 1) % k; BB.Audio.play('move'); }
+      if (n.up || n.down) { this.sel = (this.sel + (n.up ? k - 1 : 1)) % k; BB.Audio.play('move'); }
       if (n.ok && this.t > 30) this.pick(this.sel);
-      if (BB.Input.pads[0].pr.esc && this.t > 30) leave();
+      if (backPressed() && this.t > 30) { BB.Audio.play('back'); if (k === 1) afterMatch(false); else this.sel = k - 1; }
     },
     tap(x, y) { if (this.t < 30) return; const x0 = r.info ? W / 2 + 4 : W / 2 - 56; this.items().forEach((s, i) => { if (inBox(x, y, [x0, 110 + i * 18 - 4, 150, 16])) this.pick(i); }); },
     render(ctx) {
       const info = r.info, m = M;
-      UI().drawBackdrop(ctx, BB.STAGES[m ? stageOf(m.gen) : pick.stage].id, 80, 0.6);
-      const nicks = m ? m.nicks : ['', ''], me = m ? m.side : 0;
-      if (info) {
-        const c = BB.CHARS[info.char], won = info.winner === me;
-        BB.drawChar(ctx, info.char, 'win', 2 + Math.floor(this.t / 8) % 4, 84, 168, 2, 1, info.alt ? info.char + '_alt' : null);
-        T(ctx, won ? 'YOU WIN!' : nicks[info.winner] + ' WINS', W / 2, 12, { scale: 3, align: 'center', color: won ? '#ffe23a' : c.color, grad: '#ffffff', outline: '#000' });
-        if (info.fatality) T(ctx, 'FATALITY', W / 2, 40, { scale: 2, align: 'center', color: '#ff3b2f', grad: '#ffd23a', outline: '#000' });
-        T(ctx, info.wins[0] + ' - ' + info.wins[1], W / 2 + 85, 62, { scale: 2, align: 'center', color: '#ffffff', outline: '#000' });
-        T(ctx, nicks[0] + ' VS ' + nicks[1], W / 2 + 85, 82, { align: 'center', color: '#cfc6e0', shadow: '#000' });
-      } else {
+      UI().drawBackdrop(ctx, BB.STAGES[m ? m.stage : pick.stage].id, 80, 0.6);
+      const nicks = m ? m.nicks : ['', ''], me = m ? m.side : 0, them = nicks[1 - me] || 'YOUR OPPONENT';
+      if (!info) {
         T(ctx, 'MATCH OVER', W / 2, 40, { scale: 3, align: 'center', color: '#ffe23a', outline: '#000' });
-        T(ctx, (nicks[1 - me] || 'YOUR OPPONENT') + (this.oppGone === 'lost' ? ': CONNECTION LOST' : ' LEFT THE MATCH'), W / 2, 76, { align: 'center', color: '#ff9a7a', shadow: '#000' });
+        T(ctx, them + (this.oppGone === 'lost' ? ': CONNECTION LOST' : ' LEFT THE MATCH'), W / 2, 76, { align: 'center', color: '#ff9a7a', shadow: '#000' });
         this.items().forEach((it, i) => T(ctx, '> ' + it, W / 2 - 50, 110 + i * 18, { color: '#ffe23a', shadow: '#000' }));
         return;
       }
-      if (this.oppGone) T(ctx, (nicks[1 - me] || 'YOUR OPPONENT') + (this.oppGone === 'lost' ? ': CONNECTION LOST' : ' LEFT'), W / 2 + 85, 96, { align: 'center', color: '#ff9a7a', shadow: '#000' });
-      else if (m && m.remRm === m.gen && m.rm !== m.gen) T(ctx, nicks[1 - me] + ' WANTS A REMATCH!', W / 2 + 85, 96, { align: 'center', color: '#3fdc4a', shadow: '#000' });
-      else if (m && m.rm === m.gen) T(ctx, 'WAITING FOR ' + nicks[1 - me] + '...', W / 2 + 85, 96, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+      const c = BB.CHARS[info.char], won = info.winner === me;
+      BB.drawChar(ctx, info.char, 'win', 2 + Math.floor(this.t / 8) % 4, 84, 168, 2, 1, info.alt ? info.char + '_alt' : null);
+      T(ctx, won ? 'YOU WIN!' : nicks[info.winner] + ' WINS', W / 2, 12, { scale: 3, align: 'center', color: won ? '#ffe23a' : c.color, grad: '#ffffff', outline: '#000' });
+      if (info.fatality) T(ctx, 'FATALITY', W / 2, 40, { scale: 2, align: 'center', color: '#ff3b2f', grad: '#ffd23a', outline: '#000' });
+      T(ctx, info.wins[0] + ' - ' + info.wins[1], W / 2 + 85, 62, { scale: 2, align: 'center', color: '#ffffff', outline: '#000' });
+      T(ctx, nicks[0] + ' VS ' + nicks[1], W / 2 + 85, 82, { align: 'center', color: '#cfc6e0', shadow: '#000' });
+      const closed = m && m.role === 'g' && m.kind !== 'quick';     // (their room: it closed with them)
+      if (this.oppGone) T(ctx, them + (this.oppGone === 'lost' ? ': CONNECTION LOST' : closed ? ' CLOSED THE ROOM' : ' LEFT'), W / 2 + 85, 96, { align: 'center', color: '#ff9a7a', shadow: '#000' });
+      else if (m && m.remReady) T(ctx, them + ' IS READY!', W / 2 + 85, 96, { align: 'center', color: '#3fdc4a', shadow: '#000' });
       this.items().forEach((it, i) => {
         const on = i === this.sel;
         T(ctx, (on ? '> ' : '  ') + it, W / 2 + 8, 110 + i * 18, { color: on ? '#ffe23a' : '#cfc6e0', shadow: '#000' });
@@ -19301,7 +19873,7 @@ const scenes = {
   }),
 };
 
-window.addEventListener('pagehide', () => { leaveLobby(); try { if (M && M.conn && M.conn.open) M.conn.send({ k: 'bye' }); } catch (e) { /* closing */ } });
+window.addEventListener('pagehide', () => { try { if (M && M.conn && M.conn.open) M.conn.send({ k: 'bye' }); } catch (e) { /* closing */ } closeLobby(); });
 
 const api = { tick, render: fightRender, tap: fightTap, make, get match() { return M; } };
 function install() { for (const k in scenes) BB.Scenes.add(k, scenes[k]); }
@@ -19309,9 +19881,10 @@ if (BB.Scenes && BB.Scenes.add) install();
 
 return {
   install, open, picked, stagePicked, backFromSelect, backFromStage, nickProblem, setNick, shownNick, rude,
-  get nick() { return nick; }, get match() { return M; }, get net() { return N; }, get pick() { return pick; },
+  get nick() { return nick; }, get match() { return M; }, get net() { return N; }, get pick() { return pick; }, get host() { return HOST; },
   // (for the tests)
-  _t: { coreJSON, coreOf, applyCore, cloneState, restoreState, fnv, quantize, frameRng, encIn, decIn, padBits, simFrame: () => simFrame(), registry, projectUrl, lobbyList },
+  _t: { coreJSON, coreOf, applyCore, cloneState, restoreState, fnv, quantize, frameRng, encIn, decIn, padBits, simFrame: () => simFrame(), registry, projectUrl,
+    lobbyList, pulse: () => roomPulse(), setAutoPulse: v => { autoPulse = !!v; }, pwProblem, note: () => (now() - S.noteT < 4000 ? S.note : '') },
 };
 })();
 
